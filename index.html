@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>地形陰影 Terrain Hillshade</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#171208;color:#f5ecd7;line-height:1.55}
+header{padding:22px 18px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,40px)}h1 span{color:#f59e0b;font-size:.55em;display:block;letter-spacing:.08em}
+.sub{color:#c9b489;max-width:780px}main{max-width:1100px;margin:auto;padding:12px 18px 28px;display:grid;gap:14px}
+@media(min-width:860px){main{grid-template-columns:320px 1fr}.wide{grid-column:1/-1}}
+.card{background:#241a0d;border:1px solid #4a3517;border-radius:16px;padding:16px;box-shadow:0 8px 30px rgba(0,0,0,.3)}
+label{display:block;font-size:14px;color:#e8d5a8;margin:12px 0 4px}input[type=range]{width:100%;accent-color:#f59e0b}
+select,button{width:100%;padding:10px;border-radius:10px;border:1px solid #6b4d1f;background:#2e2110;color:#f5ecd7;font-size:15px}
+button{background:#b45309;border-color:#f59e0b;font-weight:700;cursor:pointer;margin-top:10px}button.secondary{background:#2e2110}
+.presets{display:grid;grid-template-columns:1fr 1fr;gap:8px}.presets button{margin-top:0}
+canvas{width:100%;height:auto;display:block;background:#201708;border-radius:12px;border:1px solid #4a3517;image-rendering:pixelated}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.stat{background:#1c1408;border:1px solid #4a3517;border-radius:12px;padding:10px}
+.stat b{display:block;font-size:20px;color:#fbbf24}.stat span{font-size:12px;color:#c9b489}
+code{background:#1c1408;padding:1px 6px;border-radius:6px;color:#fde68a}footer{max-width:1100px;margin:auto;padding:0 18px 30px;color:#a68d5f;font-size:13px}
+.val{color:#fbbf24;font-weight:700}.compass{font-size:14px;color:#e8d5a8}
+</style>
+</head>
+<body>
+<header>
+<h1>地形陰影<span>TERRAIN HILLSHADE</span></h1>
+<p class="sub">從合成 DEM（數值高程模型）逐格算坡度與坡向，再依太陽方位角／高度角算每個像元受光多少——面向太陽的坡亮、背向的坡暗，這就是地圖上立體地形的由來。可切換多向陰影（多個光源平均，減少單一光源的盲區）與高程色（hypsometric tint）混色。</p>
+</header>
+<main>
+<section class="card" aria-label="控制面板">
+<label>地形類型</label>
+<div class="presets">
+<button type="button" class="secondary" data-terrain="mountain">山脈</button>
+<button type="button" class="secondary" data-terrain="volcano">火山</button>
+<button type="button" class="secondary" data-terrain="canyon">峽谷</button>
+<button type="button" class="secondary" data-terrain="hills">丘陵</button>
+</div>
+<label for="azimuth">太陽方位角 <span class="val" id="azVal">315°</span> <span class="compass" id="azName">（西北）</span></label>
+<input id="azimuth" type="range" min="0" max="359" step="1" value="315">
+<label for="altitude">太陽高度角 <span class="val" id="altVal">45°</span></label>
+<input id="altitude" type="range" min="5" max="85" step="1" value="45">
+<label for="zfactor">高程誇張 Z 因子 <span class="val" id="zVal">1.6</span></label>
+<input id="zfactor" type="range" min="0.2" max="4" step="0.1" value="1.6">
+<label for="mode">渲染模式</label>
+<select id="mode">
+<option value="tint">高程色＋陰影混色</option>
+<option value="single">單向陰影（灰階）</option>
+<option value="multi">多向陰影（8 光源）</option>
+<option value="multiTint">多向陰影＋高程色</option>
+<option value="elev">僅高程色</option>
+<option value="slope">坡度圖</option>
+</select>
+<button id="newSeed" type="button">換一座地形（新種子）</button>
+<p style="font-size:13px;color:#c9b489">經典地圖慣例是光從西北（315°）來——即使真實太陽很少在那裡，人腦讀西北光最不容易把山谷看反。試著把方位角轉到 135°（東南），看地形是否「凹凸反轉」。</p>
+</section>
+<section class="card">
+<canvas id="dem" width="384" height="384" aria-label="地形陰影渲染"></canvas>
+<p id="probe" aria-live="polite" style="margin:10px 0 0;font-size:14px;color:#e8d5a8">點按地形可查詢該格高程、坡度、坡向與陰影值。</p>
+</section>
+<section class="card wide"><div class="grid" id="stats"></div></section>
+<section class="card wide">
+<h2 style="margin-top:0">公式</h2>
+<p>以 Horn 法用 3×3 鄰域算梯度 <code>dz/dx</code>、<code>dz/dy</code>，坡度 <code>slope = atan(Z·√((dz/dx)²+(dz/dy)²))</code>，坡向 aspect 為下坡方向（自北順時針）。陰影值：</p>
+<p><code>hillshade = cos(zenith)·cos(slope) + sin(zenith)·sin(slope)·cos(azimuth − aspect)</code></p>
+<p>其中 zenith = 90° − 太陽高度角。平坦地（slope=0）陰影值恆為 <code>sin(altitude)</code>；坡面正對太陽（aspect=azimuth）最亮，背對最暗。多向陰影把 8 個方位角的結果平均，稜線更完整但對比稍弱。高程色依高程由低至高：深綠→淺綠→黃褐→棕→灰白雪頂，再乘上陰影值混色。</p>
+</section>
+</main>
+<footer>免責聲明：非營利教育用途，教學示意，合成/示範資料。本頁 DEM 為程式合成的地形，非真實地形資料，不可用於導航、工程或防災判斷。</footer>
+<script>
+(function(){
+'use strict';
+var DEG=Math.PI/180;
+function clamp(v,a,b){return v<a?a:(v>b?b:v);}
+function mulberry32(seed){var a=seed>>>0;return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+// 核心：坡度/坡向（弧度，坡向自北順時針）+ 太陽方位/高度（度）→ 陰影值 0..1
+function hillshade(slopeRad,aspectRad,azimuthDeg,altitudeDeg){
+  var zenith=(90-altitudeDeg)*DEG, az=azimuthDeg*DEG;
+  var v=Math.cos(zenith)*Math.cos(slopeRad)+Math.sin(zenith)*Math.sin(slopeRad)*Math.cos(az-aspectRad);
+  return clamp(v,0,1);
+}
+function multiHillshade(slopeRad,aspectRad,altitudeDeg,directions){
+  var n=directions||8,sum=0;
+  for(var i=0;i<n;i++)sum+=hillshade(slopeRad,aspectRad,i*360/n,altitudeDeg);
+  return sum/n;
+}
+// 梯度 → 坡度/坡向。dzdx 向東、dzdy 向北（每單位水平距離的高程變化）
+function slopeAspect(dzdx,dzdy,zFactor){
+  var z=zFactor==null?1:zFactor;
+  var slope=Math.atan(z*Math.sqrt(dzdx*dzdx+dzdy*dzdy));
+  var aspect=Math.atan2(-dzdx,-dzdy); // 下坡方向，自北順時針
+  if(aspect<0)aspect+=Math.PI*2;
+  return{slope:slope,aspect:aspect};
+}
+function hillshadeFromGradient(dzdx,dzdy,azimuthDeg,altitudeDeg,zFactor){
+  var sa=slopeAspect(dzdx,dzdy,zFactor);
+  return hillshade(sa.slope,sa.aspect,azimuthDeg,altitudeDeg);
+}
+var TINT_STOPS=[[0,[46,102,60]],[0.25,[110,160,84]],[0.45,[196,184,110]],[0.62,[176,130,78]],[0.8,[140,110,92]],[0.93,[205,200,192]],[1,[250,250,248]]];
+function elevationColor(t){
+  t=clamp(t,0,1);
+  for(var i=1;i<TINT_STOPS.length;i++){
+    if(t<=TINT_STOPS[i][0]){
+      var a=TINT_STOPS[i-1],b=TINT_STOPS[i],f=(t-a[0])/(b[0]-a[0]);
+      return[Math.round(a[1][0]+(b[1][0]-a[1][0])*f),Math.round(a[1][1]+(b[1][1]-a[1][1])*f),Math.round(a[1][2]+(b[1][2]-a[1][2])*f)];
+    }
+  }
+  return TINT_STOPS[TINT_STOPS.length-1][1].slice();
+}
+function blendColor(rgb,shade){
+  var f=0.25+0.95*clamp(shade,0,1);
+  return[clamp(Math.round(rgb[0]*f),0,255),clamp(Math.round(rgb[1]*f),0,255),clamp(Math.round(rgb[2]*f),0,255)];
+}
+function generateDEM(size,seed,type){
+  size=size||192;type=type||'mountain';
+  var rnd=mulberry32(seed==null?7:seed),dem=new Float32Array(size*size),x,y,i;
+  var peaks=[],np=type==='volcano'?1:(type==='hills'?14:8);
+  for(i=0;i<np;i++)peaks.push({x:0.15+rnd()*0.7,y:0.15+rnd()*0.7,h:0.55+rnd()*0.75,r:0.10+rnd()*0.20});
+  if(type==='volcano')peaks=[{x:0.5,y:0.5,h:1.25,r:0.34}];
+  var ridgePhase=rnd()*Math.PI*2;
+  for(y=0;y<size;y++)for(x=0;x<size;x++){
+    var u=x/(size-1),v=y/(size-1),e=0;
+    for(i=0;i<peaks.length;i++){var dx=u-peaks[i].x,dy=v-peaks[i].y;
+      e+=peaks[i].h*Math.exp(-(dx*dx+dy*dy)/(2*peaks[i].r*peaks[i].r));}
+    if(type==='mountain'){
+      var d=Math.abs(v-(0.5+0.22*Math.sin(u*4.2+ridgePhase)));
+      e+=0.75*Math.exp(-d*d/0.012)*(0.7+0.3*Math.sin(u*17+ridgePhase));
+      e+=0.10*Math.sin(u*38)*Math.cos(v*34);
+    }else if(type==='volcano'){
+      var dc=Math.sqrt((u-0.5)*(u-0.5)+(v-0.5)*(v-0.5));
+      e-=0.55*Math.exp(-dc*dc/0.004); // 火山口凹陷
+      e+=0.05*Math.sin(Math.atan2(v-0.5,u-0.5)*9)*Math.exp(-dc*2.2);
+    }else if(type==='canyon'){
+      var river=0.5+0.20*Math.sin(u*5.0+ridgePhase)+0.06*Math.sin(u*13);
+      var dr=Math.abs(v-river);
+      e=0.95-0.85*Math.exp(-dr*dr/0.0016)+0.12*Math.sin(u*22)*Math.cos(v*19)+e*0.18;
+    }else{ // hills
+      e=e*0.55+0.08*Math.sin(u*16+ridgePhase)*Math.sin(v*14);
+    }
+    e+=0.035*Math.sin(u*71+v*53)*Math.cos(v*67-u*41); // 細節噪聲（確定性）
+    dem[y*size+x]=e;
+  }
+  return{data:dem,size:size,type:type,seed:seed};
+}
+// Horn 3x3 梯度；row 向南增加，故 dz/dy(向北) = -dz/drow
+function gradientAt(demObj,x,y,cell){
+  var s=demObj.size,d=demObj.data;cell=cell||1;
+  function z(xx,yy){xx=clamp(xx,0,s-1);yy=clamp(yy,0,s-1);return d[yy*s+xx];}
+  var dzdx=((z(x+1,y-1)+2*z(x+1,y)+z(x+1,y+1))-(z(x-1,y-1)+2*z(x-1,y)+z(x-1,y+1)))/(8*cell);
+  var dzdr=((z(x-1,y+1)+2*z(x,y+1)+z(x+1,y+1))-(z(x-1,y-1)+2*z(x,y-1)+z(x+1,y-1)))/(8*cell);
+  return{dzdx:dzdx,dzdy:-dzdr};
+}
+var state={dem:null,seed:7,type:'mountain',size:192,azimuth:315,altitude:45,zFactor:1.6,mode:'tint',min:0,max:1,meanSlopeDeg:0};
+function el(id){return document.getElementById(id);}
+function ctxOf(c){try{return c&&c.getContext?c.getContext('2d'):null;}catch(e){return null;}}
+function compassName(az){var names=['北','東北','東','東南','南','西南','西','西北'];return names[Math.round(((az%360)+360)%360/45)%8];}
+function render(){
+  if(!state.dem)state.dem=generateDEM(state.size,state.seed,state.type);
+  var dem=state.dem,s=dem.size,i,min=Infinity,max=-Infinity;
+  for(i=0;i<dem.data.length;i++){if(dem.data[i]<min)min=dem.data[i];if(dem.data[i]>max)max=dem.data[i];}
+  state.min=min;state.max=max;
+  var cell=1/s,slopeSum=0;
+  var canvas=el('dem'),ctx=ctxOf(canvas);
+  var img=null;
+  if(ctx&&ctx.createImageData){try{img=ctx.createImageData(s,s);}catch(e){img=null;}}
+  for(var y=0;y<s;y++)for(var x=0;x<s;x++){
+    var g=gradientAt(dem,x,y,cell);
+    var sa=slopeAspect(g.dzdx,g.dzdy,state.zFactor);
+    slopeSum+=sa.slope;
+    if(!img)continue;
+    var t=(dem.data[y*s+x]-min)/((max-min)||1),rgb;
+    if(state.mode==='elev')rgb=elevationColor(t);
+    else if(state.mode==='slope'){var sv=clamp(sa.slope/(Math.PI/3),0,1);rgb=[Math.round(40+215*sv),Math.round(160-110*sv),60];}
+    else{
+      var shade=(state.mode==='multi'||state.mode==='multiTint')
+        ?multiHillshade(sa.slope,sa.aspect,state.altitude,8)
+        :hillshade(sa.slope,sa.aspect,state.azimuth,state.altitude);
+      if(state.mode==='single'||state.mode==='multi'){var gv=Math.round(255*shade);rgb=[gv,gv,gv];}
+      else rgb=blendColor(elevationColor(t),shade);
+    }
+    var o=(y*s+x)*4;img.data[o]=rgb[0];img.data[o+1]=rgb[1];img.data[o+2]=rgb[2];img.data[o+3]=255;
+  }
+  state.meanSlopeDeg=(slopeSum/(s*s))/DEG;
+  if(ctx&&img){
+    // 先畫到離屏小畫布再放大，避免逐像素縮放模糊設定差異
+    try{
+      var off=document.createElement('canvas');off.width=s;off.height=s;
+      var octx=ctxOf(off);
+      if(octx&&octx.putImageData){octx.putImageData(img,0,0);
+        ctx.imageSmoothingEnabled=true;ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.drawImage(off,0,0,canvas.width,canvas.height);}
+      else ctx.putImageData(img,0,0);
+    }catch(e){try{ctx.putImageData(img,0,0);}catch(e2){}}
+  }
+  renderStats();
+}
+function renderStats(){
+  var box=el('stats');if(!box)return;
+  var flat=hillshade(0,0,state.azimuth,state.altitude);
+  var items=[[Math.round(state.max*3200)+' m','最高高程（示意）'],[Math.round(state.min*3200)+' m','最低高程（示意）'],
+    [state.meanSlopeDeg.toFixed(1)+'°','平均坡度'],[state.azimuth+'° '+compassName(state.azimuth),'太陽方位角'],
+    [state.altitude+'°','太陽高度角'],[flat.toFixed(3),'平坦地陰影值 sin(高度角)']];
+  box.innerHTML=items.map(function(it){return '<div class="stat"><b>'+it[0]+'</b><span>'+it[1]+'</span></div>';}).join('');
+}
+function syncFromUI(){
+  state.azimuth=parseInt(el('azimuth').value,10);
+  state.altitude=parseInt(el('altitude').value,10);
+  state.zFactor=parseFloat(el('zfactor').value);
+  state.mode=el('mode').value;
+  el('azVal').textContent=state.azimuth+'°';el('azName').textContent='（'+compassName(state.azimuth)+'）';
+  el('altVal').textContent=state.altitude+'°';el('zVal').textContent=state.zFactor.toFixed(1);
+  render();
+}
+function bind(){
+  ['azimuth','altitude','zfactor','mode'].forEach(function(id){el(id).addEventListener('input',syncFromUI);el(id).addEventListener('change',syncFromUI);});
+  var btns=document.querySelectorAll('[data-terrain]');
+  for(var i=0;i<btns.length;i++)(function(b){b.addEventListener('click',function(){
+    state.type=b.getAttribute('data-terrain');state.dem=generateDEM(state.size,state.seed,state.type);render();});})(btns[i]);
+  el('newSeed').addEventListener('click',function(){state.seed=(state.seed*1103515245+12345)%2147483648;
+    state.dem=generateDEM(state.size,state.seed,state.type);render();});
+  el('dem').addEventListener('click',function(ev){
+    var r=ev.currentTarget.getBoundingClientRect();if(!r.width||!state.dem)return;
+    var s=state.dem.size;
+    var x=clamp(Math.floor((ev.clientX-r.left)/r.width*s),0,s-1);
+    var y=clamp(Math.floor((ev.clientY-r.top)/r.height*s),0,s-1);
+    var g=gradientAt(state.dem,x,y,1/s),sa=slopeAspect(g.dzdx,g.dzdy,state.zFactor);
+    var hs=hillshade(sa.slope,sa.aspect,state.azimuth,state.altitude);
+    el('probe').textContent='格 ('+x+', '+y+')：高程約 '+Math.round(state.dem.data[y*s+x]*3200)+' m，坡度 '+(sa.slope/DEG).toFixed(1)+'°，坡向 '+Math.round(sa.aspect/DEG)+'°（'+compassName(sa.aspect/DEG)+'），陰影值 '+hs.toFixed(3)+'。';
+  });
+}
+window.__app={hillshade:hillshade,hillshadeValue:hillshade,multiHillshade:multiHillshade,
+  slopeAspect:slopeAspect,hillshadeFromGradient:hillshadeFromGradient,generateDEM:generateDEM,
+  gradientAt:gradientAt,elevationColor:elevationColor,blendColor:blendColor,compassName:compassName,
+  state:state,render:render};
+if(document.getElementById('dem')){state.dem=generateDEM(state.size,state.seed,state.type);bind();syncFromUI();}
+})();
+</script>
+</body>
+</html>
